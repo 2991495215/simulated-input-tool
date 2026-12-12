@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <EnableSingleFileAnalyzer>false</EnableSingleFileAnalyzer>
+    <DebugType>none</DebugType>
+    <AssemblyName>simulated-input-tool</AssemblyName>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <Version>1.2.0</Version>
+    <EnableDefaultItems>false</EnableDefaultItems>
+  </PropertyGroup>
+  <ItemGroup><Compile Include="InputTool.cs" /></ItemGroup>
+  <PropertyGroup Condition="'$(InputToolTests)' == 'true'">
+    <StartupObject>NativeTests</StartupObject>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>InputToolTests</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(InputToolTests)' == 'true'"><Compile Include="tests/NativeTests.cs" /></ItemGroup>
+</Project>

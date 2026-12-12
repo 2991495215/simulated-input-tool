@@ -1,32 +1,24 @@
 import ctypes
-import os
+import json
 import subprocess
+import tempfile
 import sys
 import tkinter as tk
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import main
 
 
 class AppTests(unittest.TestCase):
-    @unittest.skipUnless(sys.platform == 'win32', 'Windows elevation')
-    def test_frozen_elevation_resets_environment(self):
-        for result in (42, 5, OSError('cancelled')):
-            with self.subTest(result=result), patch.object(sys, 'frozen', True, create=True), patch.dict(
-                os.environ, {'PYINSTALLER_RESET_ENVIRONMENT': 'original'}
-            ):
-                def elevate(*args):
-                    self.assertEqual(os.environ['PYINSTALLER_RESET_ENVIRONMENT'], '1')
-                    if isinstance(result, Exception):
-                        raise result
-                    return result
-
-                with patch.object(ctypes.windll.shell32, 'ShellExecuteW', side_effect=elevate):
-                    self.assertEqual(main.run_as_admin(), result == 42)
-                self.assertEqual(os.environ['PYINSTALLER_RESET_ENVIRONMENT'], 'original')
+    def test_normal_startup(self):
+        with patch.object(main, 'acquire_instance', return_value=123), patch.object(
+            main.ctypes.windll.kernel32, 'CloseHandle'
+        ), patch.object(main, 'run_app') as run:
+            main.main()
+            run.assert_called_once()
 
     def test_layout_at_common_scales(self):
         main.enable_dpi_awareness()
@@ -54,6 +46,7 @@ class AppTests(unittest.TestCase):
                                     self.assertGreaterEqual(child.winfo_width(), child.winfo_reqwidth() - 2)
                     app.use_random_var.set(False)
                     app.on_random_toggle()
+                    root.after_cancel(app.save_timer)
                     self.assertTrue(app.min_speed_entry.instate(['disabled']))
                     self.assertTrue(app.fixed_speed_entry.instate(['!disabled']))
                 root.withdraw()
@@ -76,6 +69,117 @@ class AppTests(unittest.TestCase):
             handle = main.acquire_instance()
             self.assertIsNotNone(handle)
             ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+
+
+class InputTests(unittest.TestCase):
+    def setUp(self):
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.addCleanup(self.root.destroy)
+        folder = tempfile.TemporaryDirectory(dir='tmp' if Path('tmp').is_dir() else None)
+        self.addCleanup(folder.cleanup)
+        self.path = Path(folder.name) / 'config.json'
+        self.keyboard = Mock(KEY_DOWN='down')
+        self.keyboard.is_pressed.return_value = False
+        self.clipboard = Mock()
+        patches = patch.multiple(main, CONFIG_FILE=str(self.path), keyboard=self.keyboard,
+                                 pyperclip=self.clipboard, foreground_window=Mock(return_value=42),
+                                 HAS_PYSTRAY=False)
+        patches.start()
+        self.addCleanup(patches.stop)
+        self.app = main.SimulatedInputApp(self.root)
+        self.root.update()
+        self.app.config.update(use_random_speed=False, fixed_speed=0)
+
+    def test_stop_and_restart(self):
+        self.clipboard.paste.side_effect = ['AB', 'XYZ']
+        self.app.start_typing(42)
+        self.assertIn('1/2', self.app.status_var.get())
+        self.keyboard.add_hotkey.call_args.args[1]()
+        self.app.start_typing(42)
+        self.root.update()
+        self.assertEqual(''.join(c.args[0] for c in self.keyboard.write.call_args_list), 'AXYZ')
+        self.assertIn('3/3', self.app.status_var.get())
+        self.assertIsNone(self.app.stop_hotkey_hook)
+
+    def test_wait_for_start_key_release(self):
+        self.clipboard.paste.return_value = 'A'
+        self.keyboard.is_pressed.return_value = True
+        self.keyboard.add_hotkey.call_args.args[1]()
+        self.root.update()
+        self.keyboard.write.assert_not_called()
+        self.keyboard.is_pressed.return_value = False
+        self.root.after(100, self.root.quit)
+        self.root.mainloop()
+        self.keyboard.write.assert_called_once_with('A', delay=0, exact=True)
+
+    def test_switch_window(self):
+        self.clipboard.paste.return_value = 'AB'
+        self.app.start_typing(42)
+        main.foreground_window.return_value = 77
+        self.root.update()
+        self.keyboard.write.assert_called_once_with('A', delay=0, exact=True)
+        self.assertIn('窗口已切换', self.app.status_var.get())
+
+    def test_stop_during_long_delay(self):
+        self.app.config['fixed_speed'] = 60000
+        self.clipboard.paste.return_value = 'AB'
+        self.app.start_typing(42)
+        self.keyboard.add_hotkey.call_args.args[1]()
+        self.root.after(120, self.root.quit)
+        self.root.mainloop()
+        self.assertIsNone(self.app.typing_timer)
+        self.keyboard.write.assert_called_once()
+        self.keyboard.add_hotkey.return_value.assert_called_once()
+
+    def test_invalid_settings_do_not_change_config(self):
+        before = self.app.config.copy()
+        original = self.path.read_bytes()
+        self.app.min_speed_var.set('80')
+        for value in ('', '-1', 'abc', '40'):
+            self.app.max_speed_var.set(value)
+            self.assertFalse(self.app.save_settings())
+            self.assertEqual(self.app.config, before)
+            self.assertEqual(self.path.read_bytes(), original)
+
+    def test_auto_save(self):
+        self.app.fixed_speed_var.set('123')
+        self.app.use_random_var.set(False)
+        self.root.after(750, self.root.quit)
+        self.root.mainloop()
+        config = json.loads(self.path.read_text(encoding='utf-8'))
+        self.assertEqual(config['fixed_speed'], 123)
+        self.assertFalse(config['use_random_speed'])
+
+    def test_failed_replace_keeps_settings_and_hook(self):
+        original = self.path.read_bytes()
+        old_hook = self.app.start_hotkey_hook
+        new_hook = Mock()
+        self.keyboard.add_hotkey.return_value = new_hook
+        with patch.object(main.os, 'replace', side_effect=PermissionError('denied')):
+            self.app.set_hotkey('hotkey', 'alt+x')
+        self.assertIn('保存失败', self.app.status_var.get())
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+        self.assertEqual(self.app.config['hotkey'], 'ctrl+alt+v')
+        old_hook.assert_not_called()
+        new_hook.assert_called_once()
+
+    def test_record_cancel_and_restore_esc(self):
+        self.app.record_hotkey('stop_hotkey')
+        event = Mock()
+        event.name = 'esc'
+        self.app.on_key_event(event)
+        self.assertIsNone(self.app.recording)
+        self.app.set_hotkey('stop_hotkey', 'alt+x')
+        self.app.reset_stop_btn.invoke()
+        self.assertEqual(self.app.load_config()['stop_hotkey'], 'esc')
+
+    def test_clipboard_failure(self):
+        self.clipboard.paste.side_effect = OSError('busy')
+        self.app.start_typing(42)
+        self.assertIn('读取剪贴板失败', self.app.status_var.get())
+        self.keyboard.write.assert_not_called()
 
 
 if __name__ == '__main__':
